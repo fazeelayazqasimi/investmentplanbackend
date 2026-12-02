@@ -7,6 +7,7 @@ const SystemSettings = require('../models/SystemSettings');
 const walletService = require('./walletService');
 const bonusService = require('./bonusService');
 const { getCapStatus, pauseAllActive } = require('./capService');
+const { isBlockedUser } = require('./accountStatusGuard');
 
 /**
  * Rounds a number to 2 decimal places safely, avoiding common
@@ -252,7 +253,8 @@ const createInvestment = async ({
       const pendingAmount = userWallet.pendingCommissions || 0;
       const pendingMultiplier = settings.pendingReleaseMultiplier || 3;
       const maxFromPending = roundToTwoDecimals(roundedAmount * pendingMultiplier);
-      if (pendingAmount > 0) {
+      const pendingReleaseBlocked = await isBlockedUser(targetUserId);
+      if (pendingAmount > 0 && !pendingReleaseBlocked) {
         const releaseAmount = roundToTwoDecimals(Math.min(pendingAmount, maxFromPending));
         if (releaseAmount > 0) {
           userWallet.pendingCommissions = roundToTwoDecimals(pendingAmount - releaseAmount);
@@ -585,7 +587,8 @@ const createDownlineInvestmentWithEwallet = async ({
       const receiverPending = receiverWallet.pendingCommissions || 0;
       const receiverPendingMultiplier = settings.pendingReleaseMultiplier || 3;
       const receiverMaxFromPending = roundToTwoDecimals(roundedAmount * receiverPendingMultiplier);
-      if (receiverPending > 0) {
+      const receiverReleaseBlocked = await isBlockedUser(receiverId);
+      if (receiverPending > 0 && !receiverReleaseBlocked) {
         const releaseAmount = roundToTwoDecimals(Math.min(receiverPending, receiverMaxFromPending));
         if (releaseAmount > 0) {
           receiverWallet.pendingCommissions = roundToTwoDecimals(receiverPending - releaseAmount);

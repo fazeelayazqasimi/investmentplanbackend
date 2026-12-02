@@ -9,6 +9,7 @@ const RoiRun = require('../models/RoiRun');
 const walletService = require('./walletService');
 const bonusService = require('./bonusService');
 const { getCapStatus, pauseAllActive, pauseIfCapFull } = require('./capService');
+const { getBlockedUserIds, isBlockedUser, getBlockedStatusOf } = require('./accountStatusGuard');
 
 const DAY_NAMES = [
   'sunday',
@@ -28,21 +29,10 @@ const roundToTwoDecimals = (value) => {
 };
 
 /**
- * Returns the set of user IDs whose account has been soft-deleted.
- * Deleted accounts must never receive ROI or trigger profit share.
+ * Returns the set of user IDs that must never receive income:
+ * INACTIVE (deactivated), SUSPENDED (non-expired) and DELETED accounts.
+ * See services/accountStatusGuard.js
  */
-const getDeletedUserIds = async () => {
-  const deleted = await User.find({ accountStatus: 'DELETED' }).select('_id').lean();
-  return deleted.map((u) => u._id);
-};
-
-/**
- * Returns true when the given user ID belongs to a soft-deleted account.
- */
-const isDeletedUser = async (userId) => {
-  const count = await User.countDocuments({ _id: userId, accountStatus: 'DELETED' });
-  return count > 0;
-};
 
 /**
  * Normalizes a date to midnight UTC — this is the canonical "ROI date"
@@ -116,8 +106,8 @@ const processInvestmentRoi = async (investment, settings, forDate) => {
     return null; // Never process ROI for non-active investments
   }
 
-  // Soft-deleted accounts never earn ROI
-  if (await isDeletedUser(investment.user)) {
+  // INACTIVE / SUSPENDED / DELETED accounts never earn ROI
+  if (await isBlockedUser(investment.user)) {
     return null;
   }
 
@@ -162,8 +152,8 @@ const processInvestmentRoi = async (investment, settings, forDate) => {
       }
 
       // Re-check owner status inside the transaction — the account may
-      // have been soft-deleted between the initial fetch and this run.
-      if (await isDeletedUser(freshInvestment.user)) {
+      // have been deactivated/suspended/deleted between the fetch and now.
+      if (await isBlockedUser(freshInvestment.user)) {
         return;
       }
 
@@ -351,11 +341,12 @@ const processAllActiveInvestments = async (forDate = new Date()) => {
     return { processed: 0, skipped: 0, errors: [], message: 'ROI processing is disabled' };
   }
 
-  // Exclude investments owned by soft-deleted accounts — they earn no ROI.
-  const deletedUserIds = await getDeletedUserIds();
+  // Exclude investments owned by blocked accounts (INACTIVE/SUSPENDED/DELETED)
+  // — they earn no ROI and trigger no profit share.
+  const blockedUserIds = await getBlockedUserIds();
   const activeInvestments = await Investment.find({
     status: 'ACTIVE',
-    ...(deletedUserIds.length > 0 && { user: { $nin: deletedUserIds } }),
+    ...(blockedUserIds.length > 0 && { user: { $nin: blockedUserIds } }),
   });
 
   let processed = 0;
@@ -383,11 +374,11 @@ const processAllActiveInvestments = async (forDate = new Date()) => {
   const wallets = await Wallet.find({ pendingCommissions: { $gt: 0 } });
   let releasedCount = 0;
   const pendingMultiplier = settings.pendingReleaseMultiplier || 3;
-  const deletedIdSet = new Set(deletedUserIds.map((id) => id.toString()));
+  const blockedIdSet = new Set(blockedUserIds.map((id) => id.toString()));
 
   for (const wallet of wallets) {
-    // Never release funds for soft-deleted accounts
-    if (deletedIdSet.has(wallet.user.toString())) continue;
+    // Never release funds for blocked accounts
+    if (blockedIdSet.has(wallet.user.toString())) continue;
 
     const lifetimeInv = wallet.totalLifetimeInvestment || wallet.totalInvestmentAmount || 0;
     const cap3x = roundToTwoDecimals(lifetimeInv * 3);
@@ -703,11 +694,11 @@ const processManualRoi = async (percentage, forDate = new Date(), runId = null, 
   if (!run) {
     // Snapshot the active set once, in stable order — the chunk cursor
     // walks THIS list so progress is deterministic across requests.
-    // Soft-deleted accounts are excluded: they earn no ROI.
-    const deletedUserIds = await getDeletedUserIds();
+    // INACTIVE/SUSPENDED/DELETED accounts are excluded: they earn no ROI.
+    const blockedUserIds = await getBlockedUserIds();
     const activeInvestments = await Investment.find({
       status: 'ACTIVE',
-      ...(deletedUserIds.length > 0 && { user: { $nin: deletedUserIds } }),
+      ...(blockedUserIds.length > 0 && { user: { $nin: blockedUserIds } }),
     }).select('_id');
     try {
       run = await RoiRun.create({
@@ -1070,10 +1061,11 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
     return { status: 'SKIPPED', reason: 'Investment is not ACTIVE', appliedRoiAmount: 0 };
   }
 
-  // Soft-deleted accounts never earn ROI — report as an explicit skip so
-  // manual run totals stay accurate.
-  if (await isDeletedUser(investment.user)) {
-    return { status: 'SKIPPED', reason: 'Account deleted', appliedRoiAmount: 0 };
+  // INACTIVE/SUSPENDED/DELETED accounts never earn ROI — reported as an
+  // explicit skip so manual run totals stay accurate.
+  let blockedStatus = await getBlockedStatusOf(investment.user);
+  if (blockedStatus) {
+    return { status: 'SKIPPED', reason: `Account ${blockedStatus}`, appliedRoiAmount: 0 };
   }
 
   // NOTE: no pre-cap skip and no future-start skip here — manual ROI must
@@ -1093,7 +1085,7 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
   try {
     let result = null;
     let heldReason = null;
-    let deletedHold = false;
+    let blockedHold = false;
 
     await session.withTransaction(async () => {
       const freshInvestment = await Investment.findById(investment._id).session(session);
@@ -1109,9 +1101,11 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
       }
 
       // Re-check owner status inside the transaction — the account may
-      // have been soft-deleted between the initial fetch and this chunk.
-      if (await isDeletedUser(freshInvestment.user)) {
-        deletedHold = true;
+      // have been deactivated/suspended/deleted between the fetch and now.
+      const ownerBlockedStatus = await getBlockedStatusOf(freshInvestment.user);
+      if (ownerBlockedStatus) {
+        blockedHold = true;
+        blockedStatus = ownerBlockedStatus;
         return;
       }
 
@@ -1260,9 +1254,10 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
 
     if (result) return result;
 
-    // Soft-deleted account — reported as an explicit skip, never a cap hold.
-    if (deletedHold) {
-      return { status: 'SKIPPED', reason: 'Account deleted', appliedRoiAmount: 0 };
+    // INACTIVE/SUSPENDED/DELETED account — reported as an explicit skip,
+    // never a cap hold.
+    if (blockedHold) {
+      return { status: 'SKIPPED', reason: `Account ${blockedStatus || 'blocked'}`, appliedRoiAmount: 0 };
     }
 
     // Nothing was credited in this attempt — always a cap/removal hold,

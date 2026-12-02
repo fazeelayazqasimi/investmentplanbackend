@@ -5,6 +5,7 @@ const SystemSettings = require('../models/SystemSettings');
 const walletService = require('./walletService');
 const { getCapStatus, pauseAllActive } = require('./capService');
 const { sendDirectIncomeEmail } = require('../utils/emailService');
+const { isBlockedUserDoc, blockedStatusQuery } = require('./accountStatusGuard');
 
 /**
  * Rounds a number to 2 decimal places safely for currency values.
@@ -64,9 +65,9 @@ const processRegistrationBonuses = async (userId, uplineId, session) => {
 
   // --- Upline bonus for referrer ---
   if (uplineId && settings.uplineSignupBonusAmount > 0) {
-    // Soft-deleted uplines receive nothing
-    const uplineDoc = await User.findById(uplineId).select('accountStatus').session(session);
-    if (uplineDoc && uplineDoc.accountStatus === 'DELETED') {
+    // Deactivated/suspended/deleted uplines receive nothing
+    const uplineDoc = await User.findById(uplineId).select('accountStatus suspendedUntil').session(session);
+    if (isBlockedUserDoc(uplineDoc)) {
       return { userBonus, uplineBonus };
     }
     // Duplicate protection: check if this specific referral already triggered a bonus
@@ -127,7 +128,7 @@ const creditDirectIncome = async (directUplineId, investmentAmount, session, inv
 
   // Check activation status — inactive users get nothing
   const upline = await User.findById(directUplineId).session(session);
-  if (!upline || !upline.isActivated || upline.accountStatus === 'DELETED') {
+  if (!upline || !upline.isActivated || isBlockedUserDoc(upline)) {
     return null;
   }
 
@@ -258,7 +259,7 @@ const creditLevelIncome = async (level2UplineId, investmentAmount, session, inve
 
   // Check activation status — inactive users get nothing
   const upline = await User.findById(level2UplineId).session(session);
-  if (!upline || !upline.isActivated || upline.accountStatus === 'DELETED') {
+  if (!upline || !upline.isActivated || isBlockedUserDoc(upline)) {
     return null;
   }
 
@@ -378,7 +379,7 @@ const creditLevelIncomeForLevel = async (level, uplineId, investmentAmount, sess
 
   // Check activation status — inactive users get nothing
   const upline = await User.findById(uplineId).session(session);
-  if (!upline || !upline.isActivated || upline.accountStatus === 'DELETED') {
+  if (!upline || !upline.isActivated || isBlockedUserDoc(upline)) {
     return null;
   }
 
@@ -511,15 +512,15 @@ const distributeProfitShare = async (totalAmount, adminId) => {
     { $group: { _id: '$user', total: { $sum: '$amount' } } },
   ]);
 
-  // Soft-deleted accounts are excluded — their investments generate no
-  // profit share for anyone.
-  const deletedUsers = await User.find({ accountStatus: 'DELETED' }).select('_id').lean();
-  const deletedIdSet = new Set(deletedUsers.map((u) => u._id.toString()));
+  // INACTIVE/SUSPENDED/DELETED accounts are excluded — their investments
+  // generate no profit share for anyone.
+  const blockedUsers = await User.find(blockedStatusQuery()).select('_id').lean();
+  const blockedIdSet = new Set(blockedUsers.map((u) => u._id.toString()));
 
   // Map investor userId -> total invested amount
   const investorMap = {};
   investedAgg.forEach((a) => {
-    if (deletedIdSet.has(a._id.toString())) return;
+    if (blockedIdSet.has(a._id.toString())) return;
     investorMap[a._id.toString()] = a.total;
   });
 
@@ -574,7 +575,7 @@ const distributeProfitShare = async (totalAmount, adminId) => {
 
         // Check activation — inactive or deleted uplines get nothing
         const upline = await User.findById(uplineId).session(session);
-        if (!upline || !upline.isActivated || upline.accountStatus === 'DELETED') continue;
+        if (!upline || !upline.isActivated || isBlockedUserDoc(upline)) continue;
 
         // Fetch wallet for 3X cap check
         let wallet = await Wallet.findOne({ user: uplineId }).session(session);
@@ -675,8 +676,8 @@ const creditProfitShareFromRoi = async (investorId, roiAmount, session, investme
     return { distributed: 0, recipients: 0 };
   }
 
-  // Soft-deleted investor — their ROI generates no profit share
-  if (investor.accountStatus === 'DELETED') {
+  // Deactivated/suspended/deleted investors generate no profit share
+  if (isBlockedUserDoc(investor)) {
     return { distributed: 0, recipients: 0 };
   }
 
@@ -698,7 +699,7 @@ const creditProfitShareFromRoi = async (investorId, roiAmount, session, investme
     }
 
     const upline = await User.findById(currentUserId).session(session);
-    if (!upline || !upline.isActivated || upline.accountStatus === 'DELETED') {
+    if (!upline || !upline.isActivated || isBlockedUserDoc(upline)) {
       // upline IS the current user's doc — no need to fetch it again.
       currentUserId = (upline && upline.referredBy) ? upline.referredBy.toString() : null;
       continue;
