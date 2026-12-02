@@ -28,6 +28,23 @@ const roundToTwoDecimals = (value) => {
 };
 
 /**
+ * Returns the set of user IDs whose account has been soft-deleted.
+ * Deleted accounts must never receive ROI or trigger profit share.
+ */
+const getDeletedUserIds = async () => {
+  const deleted = await User.find({ accountStatus: 'DELETED' }).select('_id').lean();
+  return deleted.map((u) => u._id);
+};
+
+/**
+ * Returns true when the given user ID belongs to a soft-deleted account.
+ */
+const isDeletedUser = async (userId) => {
+  const count = await User.countDocuments({ _id: userId, accountStatus: 'DELETED' });
+  return count > 0;
+};
+
+/**
  * Normalizes a date to midnight UTC — this is the canonical "ROI date"
  * used for duplicate-distribution prevention.
  */
@@ -99,6 +116,11 @@ const processInvestmentRoi = async (investment, settings, forDate) => {
     return null; // Never process ROI for non-active investments
   }
 
+  // Soft-deleted accounts never earn ROI
+  if (await isDeletedUser(investment.user)) {
+    return null;
+  }
+
   // Global 2X/3X cap full → pause ALL active investments immediately
   // (even on 0% days / before start date — cap is wallet-global).
   const preCapCheck = await pauseIfCapFull(investment.user);
@@ -137,6 +159,12 @@ const processInvestmentRoi = async (investment, settings, forDate) => {
 
       if (!freshInvestment || freshInvestment.status !== 'ACTIVE') {
         return; // Completed/cancelled between initial fetch and now — abort safely
+      }
+
+      // Re-check owner status inside the transaction — the account may
+      // have been soft-deleted between the initial fetch and this run.
+      if (await isDeletedUser(freshInvestment.user)) {
+        return;
       }
 
       // Fetch wallet for display tracking and 3X cap
@@ -323,7 +351,12 @@ const processAllActiveInvestments = async (forDate = new Date()) => {
     return { processed: 0, skipped: 0, errors: [], message: 'ROI processing is disabled' };
   }
 
-  const activeInvestments = await Investment.find({ status: 'ACTIVE' });
+  // Exclude investments owned by soft-deleted accounts — they earn no ROI.
+  const deletedUserIds = await getDeletedUserIds();
+  const activeInvestments = await Investment.find({
+    status: 'ACTIVE',
+    ...(deletedUserIds.length > 0 && { user: { $nin: deletedUserIds } }),
+  });
 
   let processed = 0;
   let skipped = 0;
@@ -350,8 +383,12 @@ const processAllActiveInvestments = async (forDate = new Date()) => {
   const wallets = await Wallet.find({ pendingCommissions: { $gt: 0 } });
   let releasedCount = 0;
   const pendingMultiplier = settings.pendingReleaseMultiplier || 3;
+  const deletedIdSet = new Set(deletedUserIds.map((id) => id.toString()));
 
   for (const wallet of wallets) {
+    // Never release funds for soft-deleted accounts
+    if (deletedIdSet.has(wallet.user.toString())) continue;
+
     const lifetimeInv = wallet.totalLifetimeInvestment || wallet.totalInvestmentAmount || 0;
     const cap3x = roundToTwoDecimals(lifetimeInv * 3);
     const eligible = wallet.totalEligibleEarnings || 0;
@@ -666,7 +703,12 @@ const processManualRoi = async (percentage, forDate = new Date(), runId = null, 
   if (!run) {
     // Snapshot the active set once, in stable order — the chunk cursor
     // walks THIS list so progress is deterministic across requests.
-    const activeInvestments = await Investment.find({ status: 'ACTIVE' }).select('_id');
+    // Soft-deleted accounts are excluded: they earn no ROI.
+    const deletedUserIds = await getDeletedUserIds();
+    const activeInvestments = await Investment.find({
+      status: 'ACTIVE',
+      ...(deletedUserIds.length > 0 && { user: { $nin: deletedUserIds } }),
+    }).select('_id');
     try {
       run = await RoiRun.create({
         runId: runKey,
@@ -1028,6 +1070,12 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
     return { status: 'SKIPPED', reason: 'Investment is not ACTIVE', appliedRoiAmount: 0 };
   }
 
+  // Soft-deleted accounts never earn ROI — report as an explicit skip so
+  // manual run totals stay accurate.
+  if (await isDeletedUser(investment.user)) {
+    return { status: 'SKIPPED', reason: 'Account deleted', appliedRoiAmount: 0 };
+  }
+
   // NOTE: no pre-cap skip and no future-start skip here — manual ROI must
   // never skip an active investment. Cap-full users get a partial credit of
   // whatever remains (possibly 0 → reported as CAPPED, never SKIPPED), and
@@ -1045,6 +1093,7 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
   try {
     let result = null;
     let heldReason = null;
+    let deletedHold = false;
 
     await session.withTransaction(async () => {
       const freshInvestment = await Investment.findById(investment._id).session(session);
@@ -1056,6 +1105,13 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
         // Paused mid-run by the 2X/3X cap (pauseAllActive) — reported as
         // CAPPED, never SKIPPED.
         heldReason = 'Paused during this run — 2X/3X cap reached';
+        return;
+      }
+
+      // Re-check owner status inside the transaction — the account may
+      // have been soft-deleted between the initial fetch and this chunk.
+      if (await isDeletedUser(freshInvestment.user)) {
+        deletedHold = true;
         return;
       }
 
@@ -1203,6 +1259,11 @@ const processManualInvestmentRoi = async (investment, percentage, roiDate, setti
     });
 
     if (result) return result;
+
+    // Soft-deleted account — reported as an explicit skip, never a cap hold.
+    if (deletedHold) {
+      return { status: 'SKIPPED', reason: 'Account deleted', appliedRoiAmount: 0 };
+    }
 
     // Nothing was credited in this attempt — always a cap/removal hold,
     // never a skip.

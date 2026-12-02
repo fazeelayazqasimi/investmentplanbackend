@@ -532,12 +532,18 @@ const adminTriggerRoiTransfer = async () => {
     throw error;
   }
 
+  // Soft-deleted accounts are excluded — their balances stay frozen.
+  const User = require('../models/User');
+  const deletedUsers = await User.find({ accountStatus: 'DELETED' }).select('_id').lean();
+  const deletedIdSet = new Set(deletedUsers.map((u) => u._id.toString()));
+
   const wallets = await Wallet.find({ roiBalance: { $gt: 0 } });
   let processed = 0;
   let totalAmount = 0;
   const errors = [];
 
   for (const wallet of wallets) {
+    if (deletedIdSet.has(wallet.user.toString())) continue;
     try {
       const result = await transferRoiToMain(wallet.user, true);
       processed++;
@@ -563,12 +569,18 @@ const adminTriggerProfitShareTransfer = async () => {
     throw error;
   }
 
+  // Soft-deleted accounts are excluded — their balances stay frozen.
+  const User = require('../models/User');
+  const deletedUsers = await User.find({ accountStatus: 'DELETED' }).select('_id').lean();
+  const deletedIdSet = new Set(deletedUsers.map((u) => u._id.toString()));
+
   const wallets = await Wallet.find({ profitShareBalance: { $gt: 0 } });
   let processed = 0;
   let totalAmount = 0;
   const errors = [];
 
   for (const wallet of wallets) {
+    if (deletedIdSet.has(wallet.user.toString())) continue;
     try {
       const result = await transferProfitShareToMain(wallet.user, true);
       processed++;

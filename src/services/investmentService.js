@@ -142,6 +142,12 @@ const createInvestment = async ({
         error.statusCode = 400;
         throw error;
       }
+      // Soft-deleted accounts cannot hold new investments
+      if (user && user.accountStatus === 'DELETED') {
+        const error = new Error('This account has been deleted and cannot invest');
+        error.statusCode = 400;
+        throw error;
+      }
 
       // Create investment with full amount
       investment = await Investment.create(
@@ -465,6 +471,12 @@ const createDownlineInvestmentWithEwallet = async ({
   const receiver = await User.findById(receiverId);
   if (!receiver || !receiver.isActivated) {
     const error = new Error('Receiver account must be activated before investing');
+    error.statusCode = 400;
+    throw error;
+  }
+  // Soft-deleted accounts cannot receive new investments
+  if (receiver.accountStatus === 'DELETED') {
+    const error = new Error('Receiver account has been deleted');
     error.statusCode = 400;
     throw error;
   }
